@@ -1,0 +1,573 @@
+#!/usr/bin/env bash
+#
+# macsweep — safe, auditable disk cleanup for macOS.
+#
+# Dry run by default. Nothing is deleted until --execute, and even then the
+# safe tier moves items to Trash instead of deleting them outright.
+#
+# Usage:
+#   macsweep                       # dry run, safe tier only
+#   macsweep --execute             # apply safe tier (prompts to confirm)
+#   macsweep --execute --yes       # apply safe tier, no prompt (cron/automation)
+#   macsweep --dev                 # + developer tool caches (Xcode, Homebrew, npm, ...)
+#   macsweep --docker              # + docker system prune (only if the daemon is up)
+#   macsweep --ai                  # + local AI model caches (Ollama, Hugging Face, LM Studio)
+#   macsweep --verbose             # show top-5 largest subdirectories per category
+#   macsweep --include-recent      # don't skip DerivedData/simulator items modified <24h ago
+#   macsweep --history             # print a summary of past runs
+#
+# See README.md for the full safety model.
+
+set -uo pipefail
+# Deliberately no -e: one failing sub-step (e.g. a single `brew cleanup`
+# hiccup) should not abort cleanup elsewhere in the run. Failures are tracked
+# explicitly (FAIL_COUNT, the log file) instead of being hidden by -e or by
+# swallowed stderr.
+
+# ---------------------------------------------------------------------------
+# Pure / injectable functions — unit-tested directly by tests/macsweep.bats.
+# Each takes its inputs as arguments rather than reading globals, so tests
+# can exercise them without touching the real filesystem, processes, or TTY.
+# ---------------------------------------------------------------------------
+
+# KB -> human-readable string. Negative input (possible from a df-delta racing
+# concurrent background writes) is clamped to 0 rather than printed raw.
+human() {
+  local kb="$1"
+  awk -v kb="$kb" 'BEGIN {
+    if (kb < 0) kb = 0
+    if (kb < 1024) printf "%dK", kb
+    else if (kb < 1024*1024) printf "%.1fM", kb/1024
+    else printf "%.2fG", kb/1024/1024
+  }'
+}
+
+# Disk usage of a path in KB, or 0 if it does not exist.
+size_kb() {
+  local path="$1"
+  if [ -e "$path" ]; then
+    du -sk "$path" 2>/dev/null | awk '{print $1}'
+  else
+    echo 0
+  fi
+}
+
+# Refuses to proceed if invoked as root/sudo. Takes euid as an argument
+# (rather than reading $EUID) so it's testable without real root.
+require_not_root() {
+  local euid="$1"
+  if [ "$euid" -eq 0 ]; then
+    echo "macsweep: refusing to run as root/sudo — it only touches your own" >&2
+    echo "home directory and never needs elevated privileges." >&2
+    return 1
+  fi
+  return 0
+}
+
+# ~/Library/Caches entries that are excluded from the safe-tier sweep.
+# Every entry below carries a reason — an unexplained skip-list rots.
+SKIP_CACHE_SUBPATHS=(
+  # holds Desktop's VM disk image state, not just downloads — clearing forces
+  # a full re-init of the Linux VM, not just a re-download.
+  "com.docker.docker"
+  # iCloud daemon; clearing has been reported to force Apple ID re-auth for
+  # iCloud Drive on some macOS versions.
+  "com.apple.bird"
+)
+
+is_skipped_cache_subpath() {
+  local name="$1" entry
+  for entry in "${SKIP_CACHE_SUBPATHS[@]}"; do
+    [ "$name" = "$entry" ] && return 0
+  done
+  return 1
+}
+
+# Renders one progress-bar line (no trailing newline — caller controls \r vs \n).
+render_progress() {
+  local current="$1" total="$2" label="$3" width=30
+  if [ "$total" -le 0 ]; then
+    printf "  nothing to clean"
+    return 0
+  fi
+  if [ "$current" -gt "$total" ]; then
+    current="$total"
+  fi
+  local pct=$(( current * 100 / total ))
+  local filled=$(( width * pct / 100 ))
+  local empty=$(( width - filled ))
+  local bar
+  bar=$(printf '%*s' "$filled" '' | tr ' ' '#')
+  bar+=$(printf '%*s' "$empty" '' | tr ' ' '-')
+  printf "  [%s] %3d%%  %s / %s   %s" "$bar" "$pct" "$(human "$current")" "$(human "$total")" "$label"
+}
+
+# ---------------------------------------------------------------------------
+# Side-effecting helpers
+# ---------------------------------------------------------------------------
+
+LOCKFILE="${MACSWEEP_LOCKFILE:-/tmp/macsweep.lock}"
+
+acquire_lock() {
+  if mkdir "$LOCKFILE" 2>/dev/null; then
+    echo "$$" > "$LOCKFILE/pid"
+    return 0
+  fi
+  local held_pid
+  held_pid=$(cat "$LOCKFILE/pid" 2>/dev/null || echo "")
+  if [ -n "$held_pid" ] && kill -0 "$held_pid" 2>/dev/null; then
+    echo "macsweep: another run is already in progress (pid $held_pid). Exiting." >&2
+    return 1
+  fi
+  echo "macsweep: found a stale lock (pid ${held_pid:-unknown} not running) — reclaiming it." >&2
+  rm -rf "$LOCKFILE"
+  mkdir "$LOCKFILE" 2>/dev/null || return 1
+  echo "$$" > "$LOCKFILE/pid"
+  return 0
+}
+
+release_lock() {
+  rm -rf "$LOCKFILE" 2>/dev/null || true
+}
+
+# $1 = 1 if --yes was passed, $2 = prompt message. Never blocks on a non-TTY.
+confirm_or_abort() {
+  local yes_flag="$1" message="$2" reply
+  [ "$yes_flag" -eq 1 ] && return 0
+  if [ ! -t 0 ]; then
+    echo "macsweep: no TTY detected — pass --yes for non-interactive/cron use." >&2
+    return 1
+  fi
+  read -r -p "$message [y/N]: " reply
+  case "$reply" in
+    y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_process_running() {
+  pgrep -x "$1" >/dev/null 2>&1
+}
+
+docker_daemon_up() {
+  command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
+}
+
+log_line() {
+  [ -n "${LOGFILE:-}" ] && echo "$(date '+%H:%M:%S') $*" >> "$LOGFILE"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# CLI parsing
+# ---------------------------------------------------------------------------
+
+EXECUTE=0
+DEV=0
+DOCKER=0
+AI=0
+VERBOSE=0
+YES=0
+INCLUDE_RECENT=0
+SHOW_HISTORY=0
+
+print_help() {
+  grep '^#' "$0" | sed 's/^#//; s/^ //'
+}
+
+parse_args() {
+  for arg in "$@"; do
+    case "$arg" in
+      --execute) EXECUTE=1 ;;
+      --dev) DEV=1 ;;
+      --docker) DOCKER=1 ;;
+      --ai) AI=1 ;;
+      --verbose) VERBOSE=1 ;;
+      --yes) YES=1 ;;
+      --include-recent) INCLUDE_RECENT=1 ;;
+      --history) SHOW_HISTORY=1 ;;
+      -h|--help) print_help; exit 0 ;;
+      *) echo "Unknown option: $arg" >&2; exit 1 ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+BOLD=$(tput bold 2>/dev/null || true)
+RESET=$(tput sgr0 2>/dev/null || true)
+
+LOGDIR="$HOME/Library/Logs/macsweep"
+HISTORY_FILE="$LOGDIR/history.jsonl"
+LOGFILE=""
+FAIL_COUNT=0
+TOTAL_ESTIMATE_KB=0
+FREED_SO_FAR_KB=0
+TRASH_SAFE_KB=0
+TRASH_RUN_DIR=""
+
+# name|path|kind|category   kind: trash (moved not deleted) | delete (permanent) | cmd
+ITEMS=()
+
+verbose_breakdown() {
+  local dir="$1"
+  [ "$VERBOSE" -eq 1 ] || return 0
+  [ -d "$dir" ] || return 0
+  echo "      top 5 in $dir:"
+  ( cd "$dir" 2>/dev/null && du -sk -- */ 2>/dev/null | sort -rn | head -5 | while read -r kb name; do
+      printf "        %-8s %s\n" "$(human "$kb")" "$name"
+    done )
+}
+
+# Registers a directory-contents item for later processing. category ∈ safe|dev|docker|ai
+register_contents() {
+  local label="$1" dir="$2" category="$3" kind="$4"
+  [ -d "$dir" ] || return 0
+  local kb
+  kb=$(size_kb "$dir")
+  [ "${kb:-0}" -gt 0 ] || return 0
+  TOTAL_ESTIMATE_KB=$((TOTAL_ESTIMATE_KB + kb))
+  printf "  %-42s %8s   %s\n" "$label" "$(human "$kb")" "$dir"
+  verbose_breakdown "$dir"
+  ITEMS+=("$label|$dir|$kind|$category|$kb")
+}
+
+register_path() {
+  local label="$1" path="$2" category="$3" kind="$4"
+  [ -e "$path" ] || return 0
+  local kb
+  kb=$(size_kb "$path")
+  [ "${kb:-0}" -gt 0 ] || return 0
+  TOTAL_ESTIMATE_KB=$((TOTAL_ESTIMATE_KB + kb))
+  printf "  %-42s %8s   %s\n" "$label" "$(human "$kb")" "$path"
+  ITEMS+=("$label|$path|$kind|$category|$kb")
+}
+
+# Age-gated version for DerivedData / CoreSimulator: default skips anything
+# touched in the last 24h so an active build isn't yanked out from under you.
+register_contents_age_gated() {
+  local label="$1" dir="$2" category="$3" kind="$4"
+  [ -d "$dir" ] || return 0
+  if [ "$INCLUDE_RECENT" -eq 1 ]; then
+    register_contents "$label" "$dir" "$category" "$kind"
+    return 0
+  fi
+  local total_kb=0 any=0
+  local sub
+  while IFS= read -r -d '' sub; do
+    if [ -n "$(find "$sub" -maxdepth 0 -mtime +0 2>/dev/null)" ]; then
+      local kb
+      kb=$(size_kb "$sub")
+      total_kb=$((total_kb + kb))
+      TOTAL_ESTIMATE_KB=$((TOTAL_ESTIMATE_KB + kb))
+      ITEMS+=("$label: $(basename "$sub")|$sub|$kind|$category|$kb")
+      any=1
+    else
+      echo "  $label: $(basename "$sub") — skipped, modified in the last 24h (use --include-recent to force)"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+  [ "$any" -eq 1 ] && printf "  %-42s %8s   %s\n" "$label" "$(human "$total_kb")" "$dir"
+}
+
+register_cmd() {
+  local label="$1" size_hint_kb="$2" category="$3" cmd="$4"
+  TOTAL_ESTIMATE_KB=$((TOTAL_ESTIMATE_KB + size_hint_kb))
+  printf "  %-42s %8s   (%s)\n" "$label" "$(human "$size_hint_kb")" "cmd"
+  ITEMS+=("$label|$cmd|cmd|$category|$size_hint_kb")
+}
+
+xcode_or_simulator_running() {
+  is_process_running "Xcode" || is_process_running "Simulator"
+}
+
+# Returns 0 if it's OK to proceed with Xcode/Simulator-dependent items.
+xcode_guard() {
+  xcode_or_simulator_running || return 0
+  if [ "$YES" -eq 1 ] || [ ! -t 0 ]; then
+    echo "  skipped — Xcode/Simulator running (non-interactive run, not prompting)"
+    return 1
+  fi
+  local reply
+  read -r -p "  Xcode/Simulator is running — quit it to continue? [y/N]: " reply
+  case "$reply" in
+    y|Y|yes|YES)
+      osascript -e 'tell application "Xcode" to quit' >/dev/null 2>&1 || true
+      osascript -e 'tell application "Simulator" to quit' >/dev/null 2>&1 || true
+      sleep 1
+      if xcode_or_simulator_running; then
+        echo "  still running (quit was cancelled?) — skipping DerivedData/simulator items"
+        return 1
+      fi
+      return 0
+      ;;
+    *)
+      echo "  skipped — app running"
+      return 1
+      ;;
+  esac
+}
+
+collect_safe_tier() {
+  echo "${BOLD}== Safe tier (Caches, Logs, Trash) ==${RESET}"
+  register_contents "User app caches" "$HOME/Library/Caches" safe trash
+  register_contents "User logs" "$HOME/Library/Logs" safe trash
+  register_path "QuickLook thumbnail cache" "$HOME/Library/Caches/com.apple.QuickLook.thumbnailcache" safe trash
+  register_contents "Crash/diagnostic reports" "$HOME/Library/Logs/DiagnosticReports" safe trash
+  register_contents "Existing Trash contents" "$HOME/.Trash" safe delete
+  echo
+}
+
+collect_dev_tier() {
+  echo "${BOLD}== Developer tool caches (--dev) ==${RESET}"
+  if xcode_guard; then
+    register_contents_age_gated "Xcode DerivedData" "$HOME/Library/Developer/Xcode/DerivedData" dev delete
+    register_contents "Xcode iOS DeviceSupport" "$HOME/Library/Developer/Xcode/iOS DeviceSupport" dev delete
+    register_contents "Xcode watchOS DeviceSupport" "$HOME/Library/Developer/Xcode/watchOS DeviceSupport" dev delete
+    register_contents_age_gated "CoreSimulator caches" "$HOME/Library/Developer/CoreSimulator/Caches" dev delete
+    if command -v xcrun >/dev/null 2>&1; then
+      register_cmd "Delete unavailable simulators" 0 dev "xcrun simctl delete unavailable"
+    fi
+  fi
+
+  if command -v brew >/dev/null 2>&1; then
+    # Not registering brew --cache's size separately: it lives inside
+    # ~/Library/Caches, which the safe tier already sweeps — double-counting
+    # it here would inflate the estimate and, worse, `rm -rf` a path the
+    # safe tier may have already moved to Trash by the time execute runs.
+    register_cmd "brew cleanup -s (old formula versions, outside ~/Library/Caches)" 0 dev "brew cleanup -s"
+  fi
+  command -v npm  >/dev/null 2>&1 && register_cmd "npm cache clean --force" 0 dev "npm cache clean --force"
+  command -v yarn >/dev/null 2>&1 && register_cmd "yarn cache clean" 0 dev "yarn cache clean"
+  command -v pip3 >/dev/null 2>&1 && register_cmd "pip cache purge" 0 dev "pip3 cache purge"
+  command -v pod  >/dev/null 2>&1 && register_contents "CocoaPods cache" "$HOME/Library/Caches/CocoaPods" dev delete
+  command -v cargo >/dev/null 2>&1 && register_contents "Cargo registry cache" "$HOME/.cargo/registry/cache" dev delete
+  command -v gem  >/dev/null 2>&1 && register_cmd "gem cleanup" 0 dev "gem cleanup"
+  echo
+}
+
+collect_docker_tier() {
+  echo "${BOLD}== Docker (--docker) ==${RESET}"
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "  docker not found, skipping"
+  elif ! docker_daemon_up; then
+    echo "  Docker daemon not running — start Docker Desktop to prune"
+  else
+    register_cmd "docker system prune -af" 0 docker "docker system prune -af"
+  fi
+  echo
+}
+
+collect_ai_tier() {
+  echo "${BOLD}== AI tool caches (--ai) ==${RESET}"
+  register_contents "Ollama models" "$HOME/.ollama/models" ai delete
+  register_contents "Hugging Face cache" "$HOME/.cache/huggingface" ai delete
+  register_contents "LM Studio models" "$HOME/.cache/lm-studio/models" ai delete
+  register_contents "Xcode predictive code models" "$HOME/Library/Developer/Xcode/PredictiveModels" ai delete
+  echo
+}
+
+# Snapshot of Trash's existing top-level entries BEFORE this run moves
+# anything in, so "empty Trash" only ever clears what predates this run.
+PRE_RUN_TRASH_ENTRIES=()
+snapshot_trash() {
+  [ -d "$HOME/.Trash" ] || return 0
+  local entry
+  while IFS= read -r -d '' entry; do
+    PRE_RUN_TRASH_ENTRIES+=("$entry")
+  done < <(find "$HOME/.Trash" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+}
+
+do_trash_move() {
+  local src="$1"
+  local base dest
+  base=$(basename "$src")
+  dest="$TRASH_RUN_DIR/$base"
+  if mv "$src" "$dest" 2>>"${LOGFILE:-/dev/null}"; then
+    return 0
+  fi
+  return 1
+}
+
+execute_items() {
+  local n=${#ITEMS[@]}
+  local i=0
+  local is_tty=0
+  [ -t 1 ] && is_tty=1
+
+  for item in "${ITEMS[@]}"; do
+    i=$((i + 1))
+    IFS='|' read -r label target kind category kb <<< "$item"
+    local ok=1
+
+    case "$kind" in
+      trash)
+        mkdir -p "$TRASH_RUN_DIR"
+        local any_fail=0
+        if [ -d "$target" ]; then
+          local sub
+          while IFS= read -r -d '' sub; do
+            local base
+            base=$(basename "$sub")
+            if [ "$category" = "safe" ] && [[ "$target" == *"/Library/Caches" ]] && is_skipped_cache_subpath "$base"; then
+              continue
+            fi
+            if ! do_trash_move "$sub"; then
+              any_fail=1
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+              log_line "FAILED to move: $sub"
+            fi
+          done < <(find "$target" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+        fi
+        [ "$any_fail" -eq 1 ] && ok=0
+        [ "$ok" -eq 1 ] && TRASH_SAFE_KB=$((TRASH_SAFE_KB + kb))
+        log_line "trash-moved [$label] ok=$ok"
+        ;;
+      delete)
+        # "Existing Trash contents" only clears what predated this run.
+        if [ "$label" = "Existing Trash contents" ]; then
+          local e
+          for e in "${PRE_RUN_TRASH_ENTRIES[@]}"; do
+            rm -rf "$e" 2>>"${LOGFILE:-/dev/null}" || { ok=0; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+          done
+        else
+          rm -rf "$target" 2>>"${LOGFILE:-/dev/null}" || { ok=0; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+        fi
+        [ "$ok" -eq 1 ] && FREED_SO_FAR_KB=$((FREED_SO_FAR_KB + kb))
+        log_line "deleted [$label] ok=$ok"
+        ;;
+      cmd)
+        if ! eval "$target" >>"${LOGFILE:-/dev/null}" 2>&1; then
+          ok=0
+          FAIL_COUNT=$((FAIL_COUNT + 1))
+        fi
+        [ "$ok" -eq 1 ] && FREED_SO_FAR_KB=$((FREED_SO_FAR_KB + kb))
+        log_line "ran [$label] ok=$ok"
+        ;;
+    esac
+
+    if [ "$is_tty" -eq 1 ]; then
+      printf "\r%s" "$(render_progress "$FREED_SO_FAR_KB" "$TOTAL_ESTIMATE_KB" "$label")"
+    else
+      printf "  [%d/%d] %s: %s\n" "$i" "$n" "$label" "$([ "$ok" -eq 1 ] && echo ok || echo FAILED)"
+    fi
+  done
+  [ "$is_tty" -eq 1 ] && echo
+}
+
+offer_snapshot_thinning() {
+  command -v tmutil >/dev/null 2>&1 || return 0
+  [ "$YES" -eq 1 ] || [ ! -t 0 ] && return 0
+  local count
+  count=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c '^com\.apple\.TimeMachine' || true)
+  [ "${count:-0}" -gt 0 ] || return 0
+  echo
+  local reply
+  read -r -p "$count local Time Machine snapshot(s) are holding purgeable space — thin them now? This asks for your password. [y/N]: " reply
+  case "$reply" in
+    y|Y|yes|YES) sudo tmutil thinlocalsnapshots / 999999999999 4 >/dev/null 2>&1 || echo "  snapshot thinning failed or was cancelled" ;;
+    *) echo "  skipped — run 'sudo tmutil thinlocalsnapshots / <bytes> 4' manually if you change your mind" ;;
+  esac
+}
+
+show_history() {
+  if [ ! -f "$HISTORY_FILE" ]; then
+    echo "No run history yet — nothing recorded at $HISTORY_FILE"
+    return 0
+  fi
+  echo "${BOLD}macsweep run history${RESET}"
+  local n
+  n=$(wc -l < "$HISTORY_FILE" | tr -d ' ')
+  echo "  total runs recorded: $n"
+  echo
+  tail -10 "$HISTORY_FILE" | while read -r line; do
+    echo "  $line"
+  done
+}
+
+main() {
+  parse_args "$@"
+
+  require_not_root "$EUID" || exit 1
+
+  if [ "$SHOW_HISTORY" -eq 1 ]; then
+    show_history
+    exit 0
+  fi
+
+  mkdir -p "$LOGDIR"
+
+  acquire_lock || exit 1
+  trap release_lock EXIT
+
+  if [ "$EXECUTE" -eq 1 ]; then
+    LOGFILE="$LOGDIR/$(date +%Y%m%d-%H%M%S).log"
+    : > "$LOGFILE"
+    TRASH_RUN_DIR="$HOME/.Trash/macsweep-$(date +%Y%m%d-%H%M%S)"
+  fi
+
+  echo "${BOLD}macsweep${RESET}"
+  if [ "$EXECUTE" -eq 1 ]; then
+    echo "Mode: EXECUTE — safe-tier items move to Trash, --dev/--docker/--ai items are deleted permanently."
+  else
+    echo "Mode: DRY RUN — nothing will change. Re-run with --execute to apply."
+  fi
+  echo
+
+  snapshot_trash
+  collect_safe_tier
+  [ "$DEV" -eq 1 ] && collect_dev_tier
+  [ "$DOCKER" -eq 1 ] && collect_docker_tier
+  [ "$AI" -eq 1 ] && collect_ai_tier
+
+  echo "${BOLD}Estimated reclaimable:${RESET} $(human "$TOTAL_ESTIMATE_KB")"
+
+  if [ "$EXECUTE" -eq 0 ]; then
+    echo
+    echo "This was a dry run. Re-run with --execute to apply."
+    echo "Add --dev / --docker / --ai to include more categories."
+    exit 0
+  fi
+
+  confirm_or_abort "$YES" "Proceed with cleanup (estimated $(human "$TOTAL_ESTIMATE_KB"))?" || {
+    echo "Aborted — nothing changed."
+    exit 1
+  }
+
+  local df_before df_after
+  df_before=$(df -k / | awk 'NR==2{print $4}')
+
+  execute_items
+
+  df_after=$(df -k / | awk 'NR==2{print $4}')
+  local df_delta=$((df_after - df_before))
+
+  echo
+  echo "${BOLD}Summary${RESET}"
+  echo "  Estimated reclaimable:        $(human "$TOTAL_ESTIMATE_KB")"
+  echo "  Moved to Trash (not yet freed, safe tier): $(human "$TRASH_SAFE_KB")"
+  echo "  Freed immediately (--dev/--docker/--ai):   $(human "$FREED_SO_FAR_KB")"
+  echo "  Measured free-space change (df):           $(human "$df_delta")"
+  echo "  (A smaller-than-expected df change is normal on APFS — local Time"
+  echo "   Machine snapshots hold deleted blocks as 'purgeable' and macOS"
+  echo "   reclaims that space asynchronously, sometimes after several"
+  echo "   minutes. Trash-tier items also don't free space until Trash is"
+  echo "   emptied.)"
+  if [ "$FAIL_COUNT" -gt 0 ]; then
+    echo "  ${BOLD}$FAIL_COUNT item(s) failed — see $LOGFILE${RESET}"
+  fi
+
+  offer_snapshot_thinning
+
+  printf '{"ts":"%s","execute":true,"dev":%s,"docker":%s,"ai":%s,"estimate_kb":%s,"trash_kb":%s,"freed_kb":%s,"df_delta_kb":%s,"failures":%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$DEV" "$DOCKER" "$AI" "$TOTAL_ESTIMATE_KB" "$TRASH_SAFE_KB" "$FREED_SO_FAR_KB" "$df_delta" "$FAIL_COUNT" \
+    >> "$HISTORY_FILE"
+
+  [ "$FAIL_COUNT" -eq 0 ]
+}
+
+# Allow the file to be sourced (for bats tests) without running main.
+if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
+  main "$@"
+fi

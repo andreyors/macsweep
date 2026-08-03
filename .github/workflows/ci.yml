@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bats-core
+        run: brew install bats-core
+
+      - name: Shellcheck
+        run: |
+          brew install shellcheck
+          shellcheck -x macsweep
+
+      - name: Run test suite
+        run: bats tests/macsweep.bats

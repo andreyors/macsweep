@@ -1,0 +1,241 @@
+#!/usr/bin/env bats
+#
+# Tests run against a throwaway HOME sandbox (never the real one). Sourcing
+# the script (via BASH_SOURCE guard in macsweep) loads all functions without
+# executing main().
+
+setup() {
+  export SCRIPT="$BATS_TEST_DIRNAME/../macsweep"
+  export TESTDIR
+  TESTDIR="$(mktemp -d)"
+  export HOME="$TESTDIR/home"
+  mkdir -p "$HOME"
+  export MACSWEEP_LOCKFILE="$TESTDIR/macsweep.lock"
+  source "$SCRIPT"
+}
+
+teardown() {
+  rm -rf "$TESTDIR"
+}
+
+# ---------------------------------------------------------------------------
+# human()
+# ---------------------------------------------------------------------------
+
+@test "human: 0 KB" {
+  [ "$(human 0)" = "0K" ]
+}
+
+@test "human: sub-megabyte stays in K" {
+  [ "$(human 1023)" = "1023K" ]
+}
+
+@test "human: exactly 1 MB" {
+  [ "$(human 1024)" = "1.0M" ]
+}
+
+@test "human: exactly 1 GB" {
+  [ "$(human 1048576)" = "1.00G" ]
+}
+
+@test "human: negative input clamps to 0K instead of crashing" {
+  [ "$(human -500)" = "0K" ]
+}
+
+# ---------------------------------------------------------------------------
+# size_kb()
+# ---------------------------------------------------------------------------
+
+@test "size_kb: nonexistent path is 0" {
+  [ "$(size_kb "$TESTDIR/does-not-exist")" = "0" ]
+}
+
+@test "size_kb: reports nonzero for a populated dir" {
+  mkdir -p "$TESTDIR/data"
+  dd if=/dev/zero of="$TESTDIR/data/f1" bs=1024 count=2 >/dev/null 2>&1
+  local kb
+  kb=$(size_kb "$TESTDIR/data")
+  [ "$kb" -ge 2 ]
+}
+
+# ---------------------------------------------------------------------------
+# skip-list matcher
+# ---------------------------------------------------------------------------
+
+@test "skip-list: denylisted subpath is excluded" {
+  is_skipped_cache_subpath "com.docker.docker"
+}
+
+@test "skip-list: sibling not on the list is not excluded" {
+  ! is_skipped_cache_subpath "com.example.randomapp"
+}
+
+# ---------------------------------------------------------------------------
+# render_progress()
+# ---------------------------------------------------------------------------
+
+@test "render_progress: 0 percent" {
+  run render_progress 0 4194304 "starting"
+  [[ "$output" == *"0%"* ]]
+}
+
+@test "render_progress: 50 percent" {
+  run render_progress 2097152 4194304 "halfway"
+  [[ "$output" == *" 50%"* ]]
+}
+
+@test "render_progress: 100 percent" {
+  run render_progress 4194304 4194304 "done"
+  [[ "$output" == *"100%"* ]]
+}
+
+@test "render_progress: zero total shows nothing-to-clean, no divide by zero" {
+  run render_progress 0 0 "empty"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"nothing to clean"* ]]
+}
+
+@test "render_progress: current exceeding total clamps to 100 percent" {
+  run render_progress 5000000 4194304 "overflow"
+  [[ "$output" == *"100%"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# require_not_root()
+# ---------------------------------------------------------------------------
+
+@test "require_not_root: refuses when euid is 0" {
+  run require_not_root 0
+  [ "$status" -ne 0 ]
+}
+
+@test "require_not_root: allows a normal euid" {
+  run require_not_root 501
+  [ "$status" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------
+# Lock acquisition
+# ---------------------------------------------------------------------------
+
+@test "acquire_lock: first call succeeds and records its pid" {
+  acquire_lock
+  [ -f "$MACSWEEP_LOCKFILE/pid" ]
+  release_lock
+}
+
+@test "acquire_lock: refuses while held by a genuinely running process" {
+  acquire_lock
+  # overwrite pid with our own long-lived subshell's pid, still alive
+  sleep 30 &
+  local holder=$!
+  echo "$holder" > "$MACSWEEP_LOCKFILE/pid"
+  run acquire_lock
+  [ "$status" -ne 0 ]
+  kill "$holder" 2>/dev/null || true
+  release_lock
+}
+
+@test "acquire_lock: reclaims a stale lock whose pid is gone" {
+  mkdir -p "$MACSWEEP_LOCKFILE"
+  echo "99999999" > "$MACSWEEP_LOCKFILE/pid"
+  run acquire_lock
+  [ "$status" -eq 0 ]
+  release_lock
+}
+
+# ---------------------------------------------------------------------------
+# confirm_or_abort()
+# ---------------------------------------------------------------------------
+
+@test "confirm_or_abort: --yes bypasses the prompt" {
+  run confirm_or_abort 1 "proceed?"
+  [ "$status" -eq 0 ]
+}
+
+@test "confirm_or_abort: non-TTY without --yes aborts instead of hanging" {
+  run bash -c "source '$SCRIPT'; confirm_or_abort 0 'proceed?'" < /dev/null
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"no TTY"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# docker_daemon_up()
+# ---------------------------------------------------------------------------
+
+@test "docker guard: absent docker command is treated as daemon down" {
+  run bash -c '
+    export PATH="/usr/bin:/bin"
+    source "'"$SCRIPT"'"
+    docker_daemon_up
+  '
+  [ "$status" -ne 0 ]
+}
+
+# ---------------------------------------------------------------------------
+# Integration: safe-tier dry run against the fake HOME
+# ---------------------------------------------------------------------------
+
+@test "dry run against fake HOME reports the seeded cache size, changes nothing" {
+  mkdir -p "$HOME/Library/Caches/com.example.app"
+  dd if=/dev/zero of="$HOME/Library/Caches/com.example.app/blob" bs=1024 count=10 >/dev/null 2>&1
+
+  run "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Estimated reclaimable"* ]]
+  [ -f "$HOME/Library/Caches/com.example.app/blob" ]
+}
+
+@test "execute --yes moves safe-tier items to a dated Trash folder, not permanent delete" {
+  mkdir -p "$HOME/Library/Caches/com.example.app"
+  echo hello > "$HOME/Library/Caches/com.example.app/blob"
+
+  run "$SCRIPT" --execute --yes
+  [ "$status" -eq 0 ]
+  [ ! -e "$HOME/Library/Caches/com.example.app" ]
+  local moved
+  moved=$(find "$HOME/.Trash" -maxdepth 1 -name 'macsweep-*' -type d | head -1)
+  [ -n "$moved" ]
+  [ -e "$moved/com.example.app/blob" ]
+}
+
+@test "execute --yes does not empty Trash items created by this same run" {
+  mkdir -p "$HOME/.Trash"
+  echo old > "$HOME/.Trash/preexisting-file"
+  mkdir -p "$HOME/Library/Caches/com.example.app"
+  echo hello > "$HOME/Library/Caches/com.example.app/blob"
+
+  run "$SCRIPT" --execute --yes
+  [ "$status" -eq 0 ]
+  # pre-existing trash entry was cleared (it's part of the safe tier's
+  # "existing trash contents" item)...
+  [ ! -e "$HOME/.Trash/preexisting-file" ]
+  # ...but what THIS run moved into Trash survives.
+  local moved
+  moved=$(find "$HOME/.Trash" -maxdepth 1 -name 'macsweep-*' -type d | head -1)
+  [ -n "$moved" ]
+}
+
+@test "history: --history with no prior runs says so instead of erroring" {
+  run "$SCRIPT" --history
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"No run history"* ]]
+}
+
+@test "history: a completed execute run appends a history line readable by --history" {
+  mkdir -p "$HOME/Library/Caches/com.example.app"
+  echo hello > "$HOME/Library/Caches/com.example.app/blob"
+  "$SCRIPT" --execute --yes >/dev/null
+
+  run "$SCRIPT" --history
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"total runs recorded: 1"* ]]
+}
+
+@test "root guard: refuses before touching anything when euid is 0" {
+  run bash -c '
+    source "'"$SCRIPT"'"
+    require_not_root 0 || exit 1
+  '
+  [ "$status" -ne 0 ]
+}
