@@ -188,6 +188,14 @@ trash_run_dir() {
 # Integration: safe-tier dry run against the fake HOME
 # ---------------------------------------------------------------------------
 
+@test "verbose: an existing but empty registered dir prints no dangling breakdown header" {
+  mkdir -p "$HOME/Library/Caches"
+
+  run "$SCRIPT" --verbose
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"top 5 in"* ]]
+}
+
 @test "dry run against fake HOME reports the seeded cache size, changes nothing" {
   mkdir -p "$HOME/Library/Caches/com.example.app"
   dd if=/dev/zero of="$HOME/Library/Caches/com.example.app/blob" bs=1024 count=10 >/dev/null 2>&1

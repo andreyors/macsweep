@@ -208,7 +208,7 @@ FREED_SO_FAR_KB=0
 TRASH_SAFE_KB=0
 TRASH_RUN_DIR=""
 
-# name|path|kind|category   kind: trash (moved not deleted) | delete (permanent) | cmd
+# ITEMS format is documented once, at add_item() below, where entries are built.
 ITEMS=()
 
 verbose_breakdown() {
@@ -239,12 +239,14 @@ add_item() {
   ITEMS+=("$label|$target|$kind|$category|$kb|$filter_fn")
 }
 
+# Returns 1 (without registering anything) if the path doesn't exist or is
+# empty — callers use this to skip follow-on work like the --verbose breakdown.
 register_path() {
   local label="$1" path="$2" category="$3" kind="$4" filter_fn="${5:-}"
-  [ -e "$path" ] || return 0
+  [ -e "$path" ] || return 1
   local kb
   kb=$(size_kb "$path")
-  [ "${kb:-0}" -gt 0 ] || return 0
+  [ "${kb:-0}" -gt 0 ] || return 1
   printf "  %-42s %8s   %s\n" "$label" "$(human "$kb")" "$path"
   add_item "$label" "$path" "$kind" "$category" "$kb" "$filter_fn"
 }
@@ -253,8 +255,7 @@ register_path() {
 register_contents() {
   local label="$1" dir="$2" category="$3" kind="$4" filter_fn="${5:-}"
   [ -d "$dir" ] || return 0
-  register_path "$label" "$dir" "$category" "$kind" "$filter_fn"
-  verbose_breakdown "$dir"
+  register_path "$label" "$dir" "$category" "$kind" "$filter_fn" && verbose_breakdown "$dir"
 }
 
 # Age-gated version for DerivedData / CoreSimulator: default skips anything
