@@ -36,7 +36,6 @@ Mode: DRY RUN — nothing will change. Re-run with --execute to apply.
 == Safe tier (Caches, Logs, Trash) ==
   User app caches                              27.83G   /Users/you/Library/Caches
   User logs                                    539.9M   /Users/you/Library/Logs
-  Crash/diagnostic reports                       440K   /Users/you/Library/Logs/DiagnosticReports
 
 Estimated reclaimable: 28.36G
 

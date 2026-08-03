@@ -221,28 +221,40 @@ verbose_breakdown() {
     done )
 }
 
-# Registers a directory-contents item for later processing. category ∈ safe|dev|docker|ai
-register_contents() {
-  local label="$1" dir="$2" category="$3" kind="$4"
-  [ -d "$dir" ] || return 0
-  local kb
-  kb=$(size_kb "$dir")
-  [ "${kb:-0}" -gt 0 ] || return 0
+# NUL-delimited immediate children of $1 — the one place the
+# find-mindepth-1-maxdepth-1 incantation lives, shared by every caller that
+# needs to walk a directory one level deep.
+immediate_children() {
+  find "$1" -mindepth 1 -maxdepth 1 -print0 2>/dev/null
+}
+
+# Records one item and its estimated size. Every ITEMS entry has this shape:
+#   label|target|kind|category|kb|filter_fn
+# kind: trash (moved not deleted) | delete | delete_snapshot | cmd
+# filter_fn (optional): a function name called as `filter_fn <basename>` for
+#   "trash" items — returning 0 excludes that child from the move.
+add_item() {
+  local label="$1" target="$2" kind="$3" category="$4" kb="$5" filter_fn="${6:-}"
   TOTAL_ESTIMATE_KB=$((TOTAL_ESTIMATE_KB + kb))
-  printf "  %-42s %8s   %s\n" "$label" "$(human "$kb")" "$dir"
-  verbose_breakdown "$dir"
-  ITEMS+=("$label|$dir|$kind|$category|$kb")
+  ITEMS+=("$label|$target|$kind|$category|$kb|$filter_fn")
 }
 
 register_path() {
-  local label="$1" path="$2" category="$3" kind="$4"
+  local label="$1" path="$2" category="$3" kind="$4" filter_fn="${5:-}"
   [ -e "$path" ] || return 0
   local kb
   kb=$(size_kb "$path")
   [ "${kb:-0}" -gt 0 ] || return 0
-  TOTAL_ESTIMATE_KB=$((TOTAL_ESTIMATE_KB + kb))
   printf "  %-42s %8s   %s\n" "$label" "$(human "$kb")" "$path"
-  ITEMS+=("$label|$path|$kind|$category|$kb")
+  add_item "$label" "$path" "$kind" "$category" "$kb" "$filter_fn"
+}
+
+# Directory-contents item — same as register_path plus the --verbose breakdown.
+register_contents() {
+  local label="$1" dir="$2" category="$3" kind="$4" filter_fn="${5:-}"
+  [ -d "$dir" ] || return 0
+  register_path "$label" "$dir" "$category" "$kind" "$filter_fn"
+  verbose_breakdown "$dir"
 }
 
 # Age-gated version for DerivedData / CoreSimulator: default skips anything
@@ -254,28 +266,23 @@ register_contents_age_gated() {
     register_contents "$label" "$dir" "$category" "$kind"
     return 0
   fi
-  local total_kb=0 any=0
-  local sub
+  local total_kb=0 any=0 sub kb
   while IFS= read -r -d '' sub; do
-    if [ -n "$(find "$sub" -maxdepth 0 -mtime +0 2>/dev/null)" ]; then
-      local kb
-      kb=$(size_kb "$sub")
-      total_kb=$((total_kb + kb))
-      TOTAL_ESTIMATE_KB=$((TOTAL_ESTIMATE_KB + kb))
-      ITEMS+=("$label: $(basename "$sub")|$sub|$kind|$category|$kb")
-      any=1
-    else
-      echo "  $label: $(basename "$sub") — skipped, modified in the last 24h (use --include-recent to force)"
-    fi
-  done < <(find "$dir" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+    kb=$(size_kb "$sub")
+    total_kb=$((total_kb + kb))
+    add_item "$label: $(basename "$sub")" "$sub" "$kind" "$category" "$kb"
+    any=1
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -mtime +0 -print0 2>/dev/null)
+  while IFS= read -r -d '' sub; do
+    echo "  $label: $(basename "$sub") — skipped, modified in the last 24h (use --include-recent to force)"
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -not -mtime +0 -print0 2>/dev/null)
   [ "$any" -eq 1 ] && printf "  %-42s %8s   %s\n" "$label" "$(human "$total_kb")" "$dir"
 }
 
 register_cmd() {
   local label="$1" size_hint_kb="$2" category="$3" cmd="$4"
-  TOTAL_ESTIMATE_KB=$((TOTAL_ESTIMATE_KB + size_hint_kb))
   printf "  %-42s %8s   (%s)\n" "$label" "$(human "$size_hint_kb")" "cmd"
-  ITEMS+=("$label|$cmd|cmd|$category|$size_hint_kb")
+  add_item "$label" "$cmd" cmd "$category" "$size_hint_kb"
 }
 
 xcode_or_simulator_running() {
@@ -289,33 +296,30 @@ xcode_guard() {
     echo "  skipped — Xcode/Simulator running (non-interactive run, not prompting)"
     return 1
   fi
-  local reply
-  read -r -p "  Xcode/Simulator is running — quit it to continue? [y/N]: " reply
-  case "$reply" in
-    y|Y|yes|YES)
-      osascript -e 'tell application "Xcode" to quit' >/dev/null 2>&1 || true
-      osascript -e 'tell application "Simulator" to quit' >/dev/null 2>&1 || true
-      sleep 1
-      if xcode_or_simulator_running; then
-        echo "  still running (quit was cancelled?) — skipping DerivedData/simulator items"
-        return 1
-      fi
-      return 0
-      ;;
-    *)
-      echo "  skipped — app running"
-      return 1
-      ;;
-  esac
+  if ! confirm_or_abort 0 "  Xcode/Simulator is running — quit it to continue?"; then
+    echo "  skipped — app running"
+    return 1
+  fi
+  osascript -e 'tell application "Xcode" to quit' >/dev/null 2>&1 || true
+  osascript -e 'tell application "Simulator" to quit' >/dev/null 2>&1 || true
+  sleep 1
+  if xcode_or_simulator_running; then
+    echo "  still running (quit was cancelled?) — skipping DerivedData/simulator items"
+    return 1
+  fi
+  return 0
 }
 
 collect_safe_tier() {
   echo "${BOLD}== Safe tier (Caches, Logs, Trash) ==${RESET}"
-  register_contents "User app caches" "$HOME/Library/Caches" safe trash
+  # QuickLook's thumbnail cache and DiagnosticReports are already inside the
+  # two directories below, so they're not registered as separate items —
+  # doing so would re-walk (and double-count) a subtree du already summed.
+  # --verbose surfaces the biggest subdirectories within each if you want to
+  # see them called out individually.
+  register_contents "User app caches" "$HOME/Library/Caches" safe trash is_skipped_cache_subpath
   register_contents "User logs" "$HOME/Library/Logs" safe trash
-  register_path "QuickLook thumbnail cache" "$HOME/Library/Caches/com.apple.QuickLook.thumbnailcache" safe trash
-  register_contents "Crash/diagnostic reports" "$HOME/Library/Logs/DiagnosticReports" safe trash
-  register_contents "Existing Trash contents" "$HOME/.Trash" safe delete
+  register_contents "Existing Trash contents" "$HOME/.Trash" safe delete_snapshot
   echo
 }
 
@@ -341,7 +345,10 @@ collect_dev_tier() {
   command -v npm  >/dev/null 2>&1 && register_cmd "npm cache clean --force" 0 dev "npm cache clean --force"
   command -v yarn >/dev/null 2>&1 && register_cmd "yarn cache clean" 0 dev "yarn cache clean"
   command -v pip3 >/dev/null 2>&1 && register_cmd "pip cache purge" 0 dev "pip3 cache purge"
-  command -v pod  >/dev/null 2>&1 && register_contents "CocoaPods cache" "$HOME/Library/Caches/CocoaPods" dev delete
+  # Same reasoning as Homebrew above: ~/Library/Caches/CocoaPods is already
+  # covered by the safe tier, so this uses pod's own cleanup command instead
+  # of a separately-sized, separately-deleted directory item.
+  command -v pod  >/dev/null 2>&1 && register_cmd "pod cache clean --all" 0 dev "pod cache clean --all"
   command -v cargo >/dev/null 2>&1 && register_contents "Cargo registry cache" "$HOME/.cargo/registry/cache" dev delete
   command -v gem  >/dev/null 2>&1 && register_cmd "gem cleanup" 0 dev "gem cleanup"
   echo
@@ -376,7 +383,7 @@ snapshot_trash() {
   local entry
   while IFS= read -r -d '' entry; do
     PRE_RUN_TRASH_ENTRIES+=("$entry")
-  done < <(find "$HOME/.Trash" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+  done < <(immediate_children "$HOME/.Trash")
 }
 
 do_trash_move() {
@@ -398,7 +405,7 @@ execute_items() {
 
   for item in "${ITEMS[@]}"; do
     i=$((i + 1))
-    IFS='|' read -r label target kind category kb <<< "$item"
+    IFS='|' read -r label target kind category kb filter_fn <<< "$item"
     local ok=1
 
     case "$kind" in
@@ -406,11 +413,10 @@ execute_items() {
         mkdir -p "$TRASH_RUN_DIR"
         local any_fail=0
         if [ -d "$target" ]; then
-          local sub
+          local sub base
           while IFS= read -r -d '' sub; do
-            local base
             base=$(basename "$sub")
-            if [ "$category" = "safe" ] && [[ "$target" == *"/Library/Caches" ]] && is_skipped_cache_subpath "$base"; then
+            if [ -n "$filter_fn" ] && "$filter_fn" "$base"; then
               continue
             fi
             if ! do_trash_move "$sub"; then
@@ -418,34 +424,37 @@ execute_items() {
               FAIL_COUNT=$((FAIL_COUNT + 1))
               log_line "FAILED to move: $sub"
             fi
-          done < <(find "$target" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+          done < <(immediate_children "$target")
         fi
         [ "$any_fail" -eq 1 ] && ok=0
-        [ "$ok" -eq 1 ] && TRASH_SAFE_KB=$((TRASH_SAFE_KB + kb))
-        log_line "trash-moved [$label] ok=$ok"
+        ;;
+      # Acts on the pre-run Trash snapshot rather than $target's live
+      # contents, so items this same run just moved into Trash (kind=trash,
+      # above) are never swept by this step.
+      delete_snapshot)
+        local e
+        for e in "${PRE_RUN_TRASH_ENTRIES[@]}"; do
+          rm -rf "$e" 2>>"${LOGFILE:-/dev/null}" || { ok=0; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+        done
         ;;
       delete)
-        # "Existing Trash contents" only clears what predated this run.
-        if [ "$label" = "Existing Trash contents" ]; then
-          local e
-          for e in "${PRE_RUN_TRASH_ENTRIES[@]}"; do
-            rm -rf "$e" 2>>"${LOGFILE:-/dev/null}" || { ok=0; FAIL_COUNT=$((FAIL_COUNT + 1)); }
-          done
-        else
-          rm -rf "$target" 2>>"${LOGFILE:-/dev/null}" || { ok=0; FAIL_COUNT=$((FAIL_COUNT + 1)); }
-        fi
-        [ "$ok" -eq 1 ] && FREED_SO_FAR_KB=$((FREED_SO_FAR_KB + kb))
-        log_line "deleted [$label] ok=$ok"
+        rm -rf "$target" 2>>"${LOGFILE:-/dev/null}" || { ok=0; FAIL_COUNT=$((FAIL_COUNT + 1)); }
         ;;
       cmd)
         if ! eval "$target" >>"${LOGFILE:-/dev/null}" 2>&1; then
           ok=0
           FAIL_COUNT=$((FAIL_COUNT + 1))
         fi
-        [ "$ok" -eq 1 ] && FREED_SO_FAR_KB=$((FREED_SO_FAR_KB + kb))
-        log_line "ran [$label] ok=$ok"
         ;;
     esac
+
+    if [ "$kind" = "trash" ]; then
+      [ "$ok" -eq 1 ] && TRASH_SAFE_KB=$((TRASH_SAFE_KB + kb))
+      log_line "trash-moved [$label] ok=$ok"
+    else
+      [ "$ok" -eq 1 ] && FREED_SO_FAR_KB=$((FREED_SO_FAR_KB + kb))
+      log_line "$kind [$label] ok=$ok"
+    fi
 
     if [ "$is_tty" -eq 1 ]; then
       printf "\r%s" "$(render_progress "$FREED_SO_FAR_KB" "$TOTAL_ESTIMATE_KB" "$label")"
@@ -463,12 +472,11 @@ offer_snapshot_thinning() {
   count=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c '^com\.apple\.TimeMachine' || true)
   [ "${count:-0}" -gt 0 ] || return 0
   echo
-  local reply
-  read -r -p "$count local Time Machine snapshot(s) are holding purgeable space — thin them now? This asks for your password. [y/N]: " reply
-  case "$reply" in
-    y|Y|yes|YES) sudo tmutil thinlocalsnapshots / 999999999999 4 >/dev/null 2>&1 || echo "  snapshot thinning failed or was cancelled" ;;
-    *) echo "  skipped — run 'sudo tmutil thinlocalsnapshots / <bytes> 4' manually if you change your mind" ;;
-  esac
+  if confirm_or_abort 0 "$count local Time Machine snapshot(s) are holding purgeable space — thin them now? This asks for your password."; then
+    sudo tmutil thinlocalsnapshots / 999999999999 4 >/dev/null 2>&1 || echo "  snapshot thinning failed or was cancelled"
+  else
+    echo "  skipped — run 'sudo tmutil thinlocalsnapshots / <bytes> 4' manually if you change your mind"
+  fi
 }
 
 show_history() {
@@ -502,9 +510,11 @@ main() {
   trap release_lock EXIT
 
   if [ "$EXECUTE" -eq 1 ]; then
-    LOGFILE="$LOGDIR/$(date +%Y%m%d-%H%M%S).log"
+    local run_ts
+    run_ts=$(date +%Y%m%d-%H%M%S)
+    LOGFILE="$LOGDIR/$run_ts.log"
     : > "$LOGFILE"
-    TRASH_RUN_DIR="$HOME/.Trash/macsweep-$(date +%Y%m%d-%H%M%S)"
+    TRASH_RUN_DIR="$HOME/.Trash/macsweep-$run_ts"
   fi
 
   echo "${BOLD}macsweep${RESET}"

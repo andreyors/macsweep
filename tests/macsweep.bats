@@ -18,6 +18,18 @@ teardown() {
   rm -rf "$TESTDIR"
 }
 
+# Seeds a small cache item under the fake HOME's ~/Library/Caches.
+seed_cache_file() {
+  local app="${1:-com.example.app}"
+  mkdir -p "$HOME/Library/Caches/$app"
+  echo hello > "$HOME/Library/Caches/$app/blob"
+}
+
+# Path of the Trash folder this run's macsweep --execute created, if any.
+trash_run_dir() {
+  find "$HOME/.Trash" -maxdepth 1 -name 'macsweep-*' -type d | head -1
+}
+
 # ---------------------------------------------------------------------------
 # human()
 # ---------------------------------------------------------------------------
@@ -187,14 +199,13 @@ teardown() {
 }
 
 @test "execute --yes moves safe-tier items to a dated Trash folder, not permanent delete" {
-  mkdir -p "$HOME/Library/Caches/com.example.app"
-  echo hello > "$HOME/Library/Caches/com.example.app/blob"
+  seed_cache_file
 
   run "$SCRIPT" --execute --yes
   [ "$status" -eq 0 ]
   [ ! -e "$HOME/Library/Caches/com.example.app" ]
   local moved
-  moved=$(find "$HOME/.Trash" -maxdepth 1 -name 'macsweep-*' -type d | head -1)
+  moved=$(trash_run_dir)
   [ -n "$moved" ]
   [ -e "$moved/com.example.app/blob" ]
 }
@@ -202,8 +213,7 @@ teardown() {
 @test "execute --yes does not empty Trash items created by this same run" {
   mkdir -p "$HOME/.Trash"
   echo old > "$HOME/.Trash/preexisting-file"
-  mkdir -p "$HOME/Library/Caches/com.example.app"
-  echo hello > "$HOME/Library/Caches/com.example.app/blob"
+  seed_cache_file
 
   run "$SCRIPT" --execute --yes
   [ "$status" -eq 0 ]
@@ -211,9 +221,7 @@ teardown() {
   # "existing trash contents" item)...
   [ ! -e "$HOME/.Trash/preexisting-file" ]
   # ...but what THIS run moved into Trash survives.
-  local moved
-  moved=$(find "$HOME/.Trash" -maxdepth 1 -name 'macsweep-*' -type d | head -1)
-  [ -n "$moved" ]
+  [ -n "$(trash_run_dir)" ]
 }
 
 @test "history: --history with no prior runs says so instead of erroring" {
@@ -223,8 +231,7 @@ teardown() {
 }
 
 @test "history: a completed execute run appends a history line readable by --history" {
-  mkdir -p "$HOME/Library/Caches/com.example.app"
-  echo hello > "$HOME/Library/Caches/com.example.app/blob"
+  seed_cache_file
   "$SCRIPT" --execute --yes >/dev/null
 
   run "$SCRIPT" --history
