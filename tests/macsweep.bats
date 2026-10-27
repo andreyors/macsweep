@@ -232,6 +232,12 @@ trash_run_dir() {
   [ -n "$(trash_run_dir)" ]
 }
 
+@test "execute --yes with nothing to clean succeeds instead of crashing" {
+  run "$SCRIPT" --execute --yes
+
+  [ "$status" -eq 0 ]
+}
+
 @test "history: --history with no prior runs says so instead of erroring" {
   run "$SCRIPT" --history
   [ "$status" -eq 0 ]

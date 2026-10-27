@@ -404,7 +404,8 @@ execute_items() {
   local is_tty=0
   [ -t 1 ] && is_tty=1
 
-  for item in "${ITEMS[@]}"; do
+  # ${arr[@]+...}: macOS's bash 3.2 treats an empty array as unbound under -u.
+  for item in ${ITEMS[@]+"${ITEMS[@]}"}; do
     i=$((i + 1))
     IFS='|' read -r label target kind category kb filter_fn <<< "$item"
     local ok=1
@@ -434,7 +435,7 @@ execute_items() {
       # above) are never swept by this step.
       delete_snapshot)
         local e
-        for e in "${PRE_RUN_TRASH_ENTRIES[@]}"; do
+        for e in ${PRE_RUN_TRASH_ENTRIES[@]+"${PRE_RUN_TRASH_ENTRIES[@]}"}; do
           rm -rf "$e" 2>>"${LOGFILE:-/dev/null}" || { ok=0; FAIL_COUNT=$((FAIL_COUNT + 1)); }
         done
         ;;
