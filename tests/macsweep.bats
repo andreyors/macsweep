@@ -11,10 +11,14 @@ setup() {
   export HOME="$TESTDIR/home"
   mkdir -p "$HOME"
   export MACSWEEP_LOCKFILE="$TESTDIR/macsweep.lock"
+  ORIGINAL_PATH="$PATH"
   source "$SCRIPT"
 }
 
 teardown() {
+  # use_stub_path points PATH into $TESTDIR; restore it first, or deleting
+  # $TESTDIR removes the very `rm` bats calls after teardown.
+  export PATH="$ORIGINAL_PATH"
   rm -rf "$TESTDIR"
 }
 
