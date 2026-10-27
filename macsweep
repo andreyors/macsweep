@@ -142,6 +142,23 @@ docker_container_builders() {
   done
 }
 
+# Reads `hdiutil info` and prints the /Volumes mount point of every disk
+# image whose .dmg file lives under $1 (your home folder). Images stored
+# elsewhere — Xcode simulator runtimes, system assets — are never listed.
+home_dmg_mount_points() {
+  local home="$1" line image_path="" mount_point
+  while IFS= read -r line; do
+    case "$line" in
+      image-path*) image_path="${line#*: }" ;;
+      /dev/*)
+        case "$image_path" in "$home"/*.dmg|"$home"/*.DMG) ;; *) continue ;; esac
+        mount_point="${line##*$'\t'}"
+        case "$mount_point" in /Volumes/*) echo "$mount_point" ;; esac
+        ;;
+    esac
+  done
+}
+
 # ---------------------------------------------------------------------------
 # Side-effecting helpers
 # ---------------------------------------------------------------------------
@@ -371,6 +388,16 @@ register_app_caches() {
   return 0
 }
 
+# Detaching frees no disk space — it just unmounts leftover installers. It is
+# reversible (open the .dmg again), and hdiutil refuses while files are in use.
+register_mounted_dmgs() {
+  command -v hdiutil >/dev/null 2>&1 || return 0
+  local mount_point
+  while IFS= read -r mount_point; do
+    register_cmd "Detach mounted installer: ${mount_point#/Volumes/}" 0 safe "hdiutil detach $(printf '%q' "$mount_point")"
+  done < <(hdiutil info 2>/dev/null | home_dmg_mount_points "$HOME")
+}
+
 xcode_or_simulator_running() {
   is_process_running "Xcode" || is_process_running "Simulator"
 }
@@ -406,6 +433,7 @@ collect_safe_tier() {
   register_contents "User app caches" "$HOME/Library/Caches" safe trash is_skipped_cache_subpath
   register_contents "User logs" "$HOME/Library/Logs" safe trash
   register_app_caches
+  register_mounted_dmgs
   register_contents "Existing Trash contents" "$HOME/.Trash" safe delete_snapshot
   echo
 }

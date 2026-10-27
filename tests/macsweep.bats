@@ -496,6 +496,46 @@ seed_app_caches() {
 }
 
 # ---------------------------------------------------------------------------
+# Safe tier: mounted installer disk images
+# ---------------------------------------------------------------------------
+
+DMG_VOLUME="/Volumes/VS Code"
+SIMULATOR_VOLUME="/Library/Developer/CoreSimulator/Volumes/iOS_23A"
+
+# Shape of real `hdiutil info`: one image under HOME mounted in /Volumes, one
+# system-owned simulator runtime image, one partition line with no mount.
+hdiutil_info_fixture() {
+  printf '%s\n' \
+    'framework       : 683.100.3' \
+    '================================================' \
+    "image-path      : $HOME/Downloads/VSCode-darwin.dmg" \
+    'process ID      : 10209' \
+    $'/dev/disk5\tGUID_partition_scheme\t' \
+    $'/dev/disk5s1\t48465300-0000-11AA-AA11-00306543ECAC\t'"$DMG_VOLUME" \
+    '================================================' \
+    'image-path      : /Library/Developer/CoreSimulator/Images/iOS_23A.dmg' \
+    $'/dev/disk7s1\t41504653-0000-11AA-AA11-00306543ECAC\t'"$SIMULATOR_VOLUME"
+}
+
+@test "home_dmg_mount_points: only images stored under HOME, only /Volumes mounts" {
+  run home_dmg_mount_points "$HOME" < <(hdiutil_info_fixture)
+
+  [ "$output" = "$DMG_VOLUME" ]
+}
+
+@test "dmg: execute detaches a mounted installer from HOME" {
+  use_stub_path
+  hdiutil_info_fixture > "$TESTDIR/hdiutil-info.txt"
+  make_stub hdiutil "if [ \"\$1\" = info ]; then cat '$TESTDIR/hdiutil-info.txt'; fi"
+
+  run "$SCRIPT" --execute --yes
+
+  [ "$status" -eq 0 ]
+  [[ "$(calls_log)" == *"hdiutil detach $DMG_VOLUME"* ]] || return 1
+  [[ "$(calls_log)" != *"hdiutil detach $SIMULATOR_VOLUME"* ]]
+}
+
+# ---------------------------------------------------------------------------
 # ITEMS field delimiter
 # ---------------------------------------------------------------------------
 
