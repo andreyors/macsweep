@@ -102,6 +102,63 @@ render_progress() {
   printf "  [%s] %3d%%  %s / %s   %s" "$bar" "$pct" "$(human "$current")" "$(human "$total")" "$label"
 }
 
+BYTES_PER_KIB=1024
+
+# Docker size string (decimal SI units, e.g. "4.21GB", "1.5kB") -> KiB.
+docker_size_to_kb() {
+  local size="$1"
+  awk -v size="$size" -v bytes_per_kib="$BYTES_PER_KIB" 'BEGIN {
+    unit = size
+    sub(/^[0-9.]+/, "", unit)
+    bytes_per_unit["B"] = 1; bytes_per_unit["kB"] = 1e3; bytes_per_unit["MB"] = 1e6
+    bytes_per_unit["GB"] = 1e9; bytes_per_unit["TB"] = 1e12
+    printf "%d", (size + 0) * bytes_per_unit[unit] / bytes_per_kib
+  }'
+}
+
+# Reads `docker system df --format '{{.Type}}\t{{.Reclaimable}}'` and prints
+# the KiB that `docker system prune -af` can free.
+docker_prunable_kb() {
+  local type reclaimable total_kb=0
+  while IFS=$'\t' read -r type reclaimable; do
+    # prune -af never removes volumes — that needs --volumes, which we don't pass.
+    [ "$type" = "Local Volumes" ] && continue
+    total_kb=$((total_kb + $(docker_size_to_kb "${reclaimable%% *}")))
+  done
+  echo "$total_kb"
+}
+
+# Reads `docker buildx ls --format json` (one builder per line) and prints
+# "name<TAB>status" for each docker-container builder. Those keep their build
+# cache inside their own container, out of reach of `docker system prune`.
+docker_container_builders() {
+  local line name status
+  while IFS= read -r line; do
+    case "$line" in *'"Driver":"docker-container"'*) ;; *) continue ;; esac
+    # The builder's own "Name" comes before "Nodes"; node names come after.
+    name=$(printf '%s' "${line%%\"Nodes\"*}" | sed -n 's/.*"Name":"\([^"]*\)".*/\1/p')
+    status=$(printf '%s' "$line" | sed -n 's/.*"Status":"\([^"]*\)".*/\1/p')
+    printf '%s\t%s\n' "$name" "$status"
+  done
+}
+
+# Reads `hdiutil info` and prints the /Volumes mount point of every disk
+# image whose .dmg file lives under $1 (your home folder). Images stored
+# elsewhere — Xcode simulator runtimes, system assets — are never listed.
+home_dmg_mount_points() {
+  local home="$1" line image_path="" mount_point
+  while IFS= read -r line; do
+    case "$line" in
+      image-path*) image_path="${line#*: }" ;;
+      /dev/*)
+        case "$image_path" in "$home"/*.dmg|"$home"/*.DMG) ;; *) continue ;; esac
+        mount_point="${line##*$'\t'}"
+        case "$mount_point" in /Volumes/*) echo "$mount_point" ;; esac
+        ;;
+    esac
+  done
+}
+
 # ---------------------------------------------------------------------------
 # Side-effecting helpers
 # ---------------------------------------------------------------------------
@@ -151,6 +208,10 @@ is_process_running() {
 
 docker_daemon_up() {
   command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
+}
+
+colima_running() {
+  command -v colima >/dev/null 2>&1 && colima status >/dev/null 2>&1
 }
 
 log_line() {
@@ -230,13 +291,25 @@ immediate_children() {
 
 # Records one item and its estimated size. Every ITEMS entry has this shape:
 #   label|target|kind|category|kb|filter_fn
-# kind: trash (moved not deleted) | delete | delete_snapshot | cmd
+# kind: trash (children moved not deleted) | trash_path (the path itself moved,
+#   keeping its place under $HOME so same-named dirs never collide) | delete |
+#   delete_snapshot | cmd
 # filter_fn (optional): a function name called as `filter_fn <basename>` for
 #   "trash" items — returning 0 excludes that child from the move.
+ITEM_FIELD_SEPARATOR="|"
+
 add_item() {
   local label="$1" target="$2" kind="$3" category="$4" kb="$5" filter_fn="${6:-}"
+  # A separator inside a field would shift every later field on read-back.
+  case "$label$target" in
+    *"$ITEM_FIELD_SEPARATOR"*)
+      echo "  skipped — '$ITEM_FIELD_SEPARATOR' in name: $target"
+      return 1
+      ;;
+  esac
   TOTAL_ESTIMATE_KB=$((TOTAL_ESTIMATE_KB + kb))
-  ITEMS+=("$label|$target|$kind|$category|$kb|$filter_fn")
+  local sep="$ITEM_FIELD_SEPARATOR"
+  ITEMS+=("$label$sep$target$sep$kind$sep$category$sep$kb$sep$filter_fn")
 }
 
 # Returns 1 (without registering anything) if the path doesn't exist or is
@@ -286,6 +359,45 @@ register_cmd() {
   add_item "$label" "$cmd" cmd "$category" "$size_hint_kb"
 }
 
+# Chromium/Electron cache folders inside ~/Library/Application Support. Each
+# is rebuilt on the app's next launch; the profile around them (cookies,
+# history, extensions, logins) is never touched.
+CHROMIUM_CACHE_DIR_NAMES=("Code Cache" "GPUCache" "ShaderCache" "GrShaderCache"
+  "DawnGraphiteCache" "DawnWebGPUCache")
+CHROMIUM_CACHE_SUBPATHS=("Service Worker/CacheStorage")
+# Deep enough for <vendor>/<app>/<profile>/Service Worker/CacheStorage.
+APP_SUPPORT_SCAN_DEPTH=5
+
+register_app_caches() {
+  local app_support="$HOME/Library/Application Support"
+  [ -d "$app_support" ] || return 0
+  local match_args=() name cache_dir kb total_kb=0 count=0
+  for name in "${CHROMIUM_CACHE_DIR_NAMES[@]}"; do match_args+=(-name "$name" -o); done
+  for name in "${CHROMIUM_CACHE_SUBPATHS[@]}"; do match_args+=(-path "*/$name" -o); done
+  unset 'match_args[${#match_args[@]}-1]'  # drop the trailing -o
+
+  while IFS= read -r -d '' cache_dir; do
+    kb=$(size_kb "$cache_dir")
+    [ "${kb:-0}" -gt 0 ] || continue
+    add_item "App cache: ${cache_dir#"$app_support"/}" "$cache_dir" trash_path safe "$kb" || continue
+    total_kb=$((total_kb + kb))
+    count=$((count + 1))
+  done < <(find "$app_support" -maxdepth "$APP_SUPPORT_SCAN_DEPTH" -type d \( "${match_args[@]}" \) -prune -print0 2>/dev/null)
+
+  [ "$count" -gt 0 ] && printf "  %-42s %8s   %s\n" "Chromium/Electron app caches ($count dirs)" "$(human "$total_kb")" "$app_support"
+  return 0
+}
+
+# Detaching frees no disk space — it just unmounts leftover installers. It is
+# reversible (open the .dmg again), and hdiutil refuses while files are in use.
+register_mounted_dmgs() {
+  command -v hdiutil >/dev/null 2>&1 || return 0
+  local mount_point
+  while IFS= read -r mount_point; do
+    register_cmd "Detach mounted installer: ${mount_point#/Volumes/}" 0 safe "hdiutil detach $(printf '%q' "$mount_point")"
+  done < <(hdiutil info 2>/dev/null | home_dmg_mount_points "$HOME")
+}
+
 xcode_or_simulator_running() {
   is_process_running "Xcode" || is_process_running "Simulator"
 }
@@ -320,6 +432,8 @@ collect_safe_tier() {
   # see them called out individually.
   register_contents "User app caches" "$HOME/Library/Caches" safe trash is_skipped_cache_subpath
   register_contents "User logs" "$HOME/Library/Logs" safe trash
+  register_app_caches
+  register_mounted_dmgs
   register_contents "Existing Trash contents" "$HOME/.Trash" safe delete_snapshot
   echo
 }
@@ -352,6 +466,12 @@ collect_dev_tier() {
   command -v pod  >/dev/null 2>&1 && register_cmd "pod cache clean --all" 0 dev "pod cache clean --all"
   command -v cargo >/dev/null 2>&1 && register_contents "Cargo registry cache" "$HOME/.cargo/registry/cache" dev delete
   command -v gem  >/dev/null 2>&1 && register_cmd "gem cleanup" 0 dev "gem cleanup"
+  # Removes tool versions no tracked mise config asks for. A virtualenv built
+  # on a removed Python breaks — recreate it, or pin that version in a config.
+  command -v mise >/dev/null 2>&1 && register_cmd "mise prune (unused tool versions)" 0 dev "mise prune --yes"
+  command -v uv   >/dev/null 2>&1 && register_cmd "uv cache prune" 0 dev "uv cache prune"
+  command -v pnpm >/dev/null 2>&1 && register_cmd "pnpm store prune" 0 dev "pnpm store prune"
+  command -v dotnet >/dev/null 2>&1 && register_cmd "NuGet caches (dotnet nuget locals)" 0 dev "dotnet nuget locals all --clear"
   echo
 }
 
@@ -362,9 +482,29 @@ collect_docker_tier() {
   elif ! docker_daemon_up; then
     echo "  Docker daemon not running — start Docker Desktop to prune"
   else
-    register_cmd "docker system prune -af" 0 docker "docker system prune -af"
+    local prunable_kb
+    prunable_kb=$(docker system df --format '{{.Type}}\t{{.Reclaimable}}' 2>/dev/null | docker_prunable_kb)
+    register_cmd "docker system prune -af" "$prunable_kb" docker "docker system prune -af"
+    register_buildx_builders
+    # Registered after every prune: the VM's disk image only shrinks on the
+    # host once the guest discards the blocks those prunes freed.
+    if colima_running; then
+      register_cmd "Colima VM disk trim (returns space to macOS)" 0 docker "colima ssh -- sudo fstrim -a"
+    fi
   fi
   echo
+}
+
+register_buildx_builders() {
+  local name status quoted_name cmd
+  while IFS=$'\t' read -r name status; do
+    [ -n "$name" ] || continue
+    quoted_name=$(printf '%q' "$name")
+    cmd="docker buildx prune --builder $quoted_name -af"
+    # prune boots a stopped builder; stop it again so the run leaves it as found.
+    [ "$status" = "stopped" ] && cmd+=" && docker buildx stop $quoted_name"
+    register_cmd "buildx builder cache: $name" 0 docker "$cmd"
+  done < <(docker buildx ls --format json 2>/dev/null | docker_container_builders)
 }
 
 collect_ai_tier() {
@@ -404,9 +544,10 @@ execute_items() {
   local is_tty=0
   [ -t 1 ] && is_tty=1
 
-  for item in "${ITEMS[@]}"; do
+  # ${arr[@]+...}: macOS's bash 3.2 treats an empty array as unbound under -u.
+  for item in ${ITEMS[@]+"${ITEMS[@]}"}; do
     i=$((i + 1))
-    IFS='|' read -r label target kind category kb filter_fn <<< "$item"
+    IFS="$ITEM_FIELD_SEPARATOR" read -r label target kind category kb filter_fn <<< "$item"
     local ok=1
 
     case "$kind" in
@@ -429,12 +570,21 @@ execute_items() {
         fi
         [ "$any_fail" -eq 1 ] && ok=0
         ;;
+      trash_path)
+        local dest="$TRASH_RUN_DIR/${target#"$HOME"/}"
+        mkdir -p "$(dirname "$dest")"
+        if ! mv "$target" "$dest" 2>>"${LOGFILE:-/dev/null}"; then
+          ok=0
+          FAIL_COUNT=$((FAIL_COUNT + 1))
+          log_line "FAILED to move: $target"
+        fi
+        ;;
       # Acts on the pre-run Trash snapshot rather than $target's live
       # contents, so items this same run just moved into Trash (kind=trash,
       # above) are never swept by this step.
       delete_snapshot)
         local e
-        for e in "${PRE_RUN_TRASH_ENTRIES[@]}"; do
+        for e in ${PRE_RUN_TRASH_ENTRIES[@]+"${PRE_RUN_TRASH_ENTRIES[@]}"}; do
           rm -rf "$e" 2>>"${LOGFILE:-/dev/null}" || { ok=0; FAIL_COUNT=$((FAIL_COUNT + 1)); }
         done
         ;;
@@ -449,7 +599,7 @@ execute_items() {
         ;;
     esac
 
-    if [ "$kind" = "trash" ]; then
+    if [ "$kind" = "trash" ] || [ "$kind" = "trash_path" ]; then
       [ "$ok" -eq 1 ] && TRASH_SAFE_KB=$((TRASH_SAFE_KB + kb))
       log_line "trash-moved [$label] ok=$ok"
     else

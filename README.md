@@ -91,9 +91,9 @@ do more than they do. What it offers instead:
 
 | Flag | Category | Deletion | Notes |
 |---|---|---|---|
-| *(default)* | User Caches, Logs, QuickLook thumbnails, crash reports, Trash | **Trash-based** (reversible) | Denylisted subpaths (e.g. `com.docker.docker`, `com.apple.bird`) are skipped — see the script for why. |
-| `--dev` | Xcode DerivedData/DeviceSupport/simulator caches, Homebrew, npm, Yarn, pip, CocoaPods, Cargo, RubyGems | Permanent | DerivedData/simulator items modified in the last 24h are skipped by default (`--include-recent` to force). Skips if Xcode/Simulator is running and you decline to quit it. |
-| `--docker` | `docker system prune -af` | Permanent | Only runs if the Docker daemon is actually reachable — otherwise it's skipped with a message, not a cryptic connection error. |
+| *(default)* | User Caches, Logs, QuickLook thumbnails, crash reports, Trash; Chromium/Electron cache folders in Application Support (`Code Cache`, `GPUCache`, shader caches, `Service Worker/CacheStorage`) | **Trash-based** (reversible) | Denylisted subpaths (e.g. `com.docker.docker`, `com.apple.bird`) are skipped — see the script for why. App cache folders keep their path under `~` inside the Trash folder, so same-named caches never collide; the browser profile around them is never touched. Also detaches mounted `.dmg` installers stored under your home folder (reversible — open the `.dmg` again). |
+| `--dev` | Xcode DerivedData/DeviceSupport/simulator caches, Homebrew, npm, Yarn, pip, CocoaPods, Cargo, RubyGems, mise (unused tool versions), uv, pnpm store, NuGet | Permanent | DerivedData/simulator items modified in the last 24h are skipped by default (`--include-recent` to force). Skips if Xcode/Simulator is running and you decline to quit it. |
+| `--docker` | `docker system prune -af`, caches of `docker-container` buildx builders, Colima disk trim | Permanent | Only runs if the Docker daemon is actually reachable — otherwise it's skipped with a message, not a cryptic connection error. The estimate comes from `docker system df` (volumes excluded — they are never pruned). A stopped buildx builder is stopped again after its prune. If Colima is running, `fstrim` inside the VM hands the pruned space back to macOS — without it the VM's disk file does not shrink. |
 | `--ai` | Ollama models, Hugging Face cache, LM Studio models, Xcode predictive code models | Permanent | Kept separate from `--dev` — these are multi-GB model weights, not rebuild-cheap build caches. |
 
 ## Usage
@@ -122,6 +122,8 @@ What this script **never** touches, under any flag:
   things in ways that are hard to diagnose.
 - Anything requiring `sudo` for its main operation — the script refuses to
   run under `sudo`/root outright (it only needs your own home directory).
+  The Colima trim runs `sudo fstrim` *inside the Linux VM* (passwordless
+  there), never on your Mac.
   The one exception is a single, explicitly opt-in, scoped `sudo
   tmutil thinlocalsnapshots` call, offered only if local Time Machine
   snapshots are detected holding purgeable space, never under `--yes`.

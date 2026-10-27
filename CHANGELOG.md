@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Safe tier: Chromium/Electron cache folders in `~/Library/Application Support` (moved to Trash at
+  their path under `~`, so same-named caches never collide); detach mounted `.dmg` installers stored
+  under the home folder.
+- `--dev`: `mise prune`, `uv cache prune`, `pnpm store prune`, `dotnet nuget locals all --clear`.
+- `--docker`: size estimate from `docker system df` (was 0K); prune caches of `docker-container`
+  buildx builders (re-stopping builders that were stopped); `fstrim` inside a running Colima VM so
+  pruned space returns to macOS.
+- Fix: `--execute` with nothing to clean crashed with `ITEMS[@]: unbound variable` on macOS's
+  bash 3.2.
+- Items whose name contains the `|` field separator are skipped instead of corrupting the run.
+
 ## 0.1.0 — 2026-08-03
 
 Initial release.
