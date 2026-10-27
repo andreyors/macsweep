@@ -274,7 +274,9 @@ immediate_children() {
 
 # Records one item and its estimated size. Every ITEMS entry has this shape:
 #   label|target|kind|category|kb|filter_fn
-# kind: trash (moved not deleted) | delete | delete_snapshot | cmd
+# kind: trash (children moved not deleted) | trash_path (the path itself moved,
+#   keeping its place under $HOME so same-named dirs never collide) | delete |
+#   delete_snapshot | cmd
 # filter_fn (optional): a function name called as `filter_fn <basename>` for
 #   "trash" items — returning 0 excludes that child from the move.
 ITEM_FIELD_SEPARATOR="|"
@@ -340,6 +342,35 @@ register_cmd() {
   add_item "$label" "$cmd" cmd "$category" "$size_hint_kb"
 }
 
+# Chromium/Electron cache folders inside ~/Library/Application Support. Each
+# is rebuilt on the app's next launch; the profile around them (cookies,
+# history, extensions, logins) is never touched.
+CHROMIUM_CACHE_DIR_NAMES=("Code Cache" "GPUCache" "ShaderCache" "GrShaderCache"
+  "DawnGraphiteCache" "DawnWebGPUCache")
+CHROMIUM_CACHE_SUBPATHS=("Service Worker/CacheStorage")
+# Deep enough for <vendor>/<app>/<profile>/Service Worker/CacheStorage.
+APP_SUPPORT_SCAN_DEPTH=5
+
+register_app_caches() {
+  local app_support="$HOME/Library/Application Support"
+  [ -d "$app_support" ] || return 0
+  local match_args=() name cache_dir kb total_kb=0 count=0
+  for name in "${CHROMIUM_CACHE_DIR_NAMES[@]}"; do match_args+=(-name "$name" -o); done
+  for name in "${CHROMIUM_CACHE_SUBPATHS[@]}"; do match_args+=(-path "*/$name" -o); done
+  unset 'match_args[${#match_args[@]}-1]'  # drop the trailing -o
+
+  while IFS= read -r -d '' cache_dir; do
+    kb=$(size_kb "$cache_dir")
+    [ "${kb:-0}" -gt 0 ] || continue
+    add_item "App cache: ${cache_dir#"$app_support"/}" "$cache_dir" trash_path safe "$kb" || continue
+    total_kb=$((total_kb + kb))
+    count=$((count + 1))
+  done < <(find "$app_support" -maxdepth "$APP_SUPPORT_SCAN_DEPTH" -type d \( "${match_args[@]}" \) -prune -print0 2>/dev/null)
+
+  [ "$count" -gt 0 ] && printf "  %-42s %8s   %s\n" "Chromium/Electron app caches ($count dirs)" "$(human "$total_kb")" "$app_support"
+  return 0
+}
+
 xcode_or_simulator_running() {
   is_process_running "Xcode" || is_process_running "Simulator"
 }
@@ -374,6 +405,7 @@ collect_safe_tier() {
   # see them called out individually.
   register_contents "User app caches" "$HOME/Library/Caches" safe trash is_skipped_cache_subpath
   register_contents "User logs" "$HOME/Library/Logs" safe trash
+  register_app_caches
   register_contents "Existing Trash contents" "$HOME/.Trash" safe delete_snapshot
   echo
 }
@@ -510,6 +542,15 @@ execute_items() {
         fi
         [ "$any_fail" -eq 1 ] && ok=0
         ;;
+      trash_path)
+        local dest="$TRASH_RUN_DIR/${target#"$HOME"/}"
+        mkdir -p "$(dirname "$dest")"
+        if ! mv "$target" "$dest" 2>>"${LOGFILE:-/dev/null}"; then
+          ok=0
+          FAIL_COUNT=$((FAIL_COUNT + 1))
+          log_line "FAILED to move: $target"
+        fi
+        ;;
       # Acts on the pre-run Trash snapshot rather than $target's live
       # contents, so items this same run just moved into Trash (kind=trash,
       # above) are never swept by this step.
@@ -530,7 +571,7 @@ execute_items() {
         ;;
     esac
 
-    if [ "$kind" = "trash" ]; then
+    if [ "$kind" = "trash" ] || [ "$kind" = "trash_path" ]; then
       [ "$ok" -eq 1 ] && TRASH_SAFE_KB=$((TRASH_SAFE_KB + kb))
       log_line "trash-moved [$label] ok=$ok"
     else

@@ -445,6 +445,57 @@ DEV_TOOL_COMMANDS=(
 }
 
 # ---------------------------------------------------------------------------
+# Safe tier: Chromium/Electron caches in Application Support
+# ---------------------------------------------------------------------------
+
+APP_SUPPORT_REL="Library/Application Support"
+CHROME_PROFILE_REL="$APP_SUPPORT_REL/Google/Chrome/Default"
+ELECTRON_APP_REL="$APP_SUPPORT_REL/SomeElectronApp"
+
+seed_app_caches() {
+  mkdir -p "$HOME/$CHROME_PROFILE_REL/Code Cache/js" \
+           "$HOME/$CHROME_PROFILE_REL/Service Worker/CacheStorage" \
+           "$HOME/$ELECTRON_APP_REL/Code Cache"
+  echo blob > "$HOME/$CHROME_PROFILE_REL/Code Cache/js/blob"
+  echo blob > "$HOME/$CHROME_PROFILE_REL/Service Worker/CacheStorage/blob"
+  echo blob > "$HOME/$ELECTRON_APP_REL/Code Cache/blob"
+  echo keep > "$HOME/$CHROME_PROFILE_REL/Bookmarks"
+}
+
+@test "app caches: dry run lists Chromium/Electron caches and changes nothing" {
+  seed_app_caches
+
+  run "$SCRIPT"
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Chromium/Electron app caches"* ]] || return 1
+  [ -f "$HOME/$ELECTRON_APP_REL/Code Cache/blob" ]
+}
+
+@test "app caches: execute moves same-named caches to distinct Trash paths" {
+  seed_app_caches
+
+  run "$SCRIPT" --execute --yes
+
+  [ "$status" -eq 0 ]
+  local trash
+  trash=$(trash_run_dir)
+  [ -f "$trash/$CHROME_PROFILE_REL/Code Cache/js/blob" ]
+  [ -f "$trash/$ELECTRON_APP_REL/Code Cache/blob" ]
+  [ -f "$trash/$CHROME_PROFILE_REL/Service Worker/CacheStorage/blob" ]
+}
+
+@test "app caches: execute leaves the browser profile around the caches alone" {
+  seed_app_caches
+
+  run "$SCRIPT" --execute --yes
+
+  [ "$status" -eq 0 ]
+  [ -f "$HOME/$CHROME_PROFILE_REL/Bookmarks" ]
+  [ -d "$HOME/$CHROME_PROFILE_REL/Service Worker" ]
+}
+
+# ---------------------------------------------------------------------------
 # ITEMS field delimiter
 # ---------------------------------------------------------------------------
 
