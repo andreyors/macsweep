@@ -260,3 +260,16 @@ trash_run_dir() {
   '
   [ "$status" -ne 0 ]
 }
+
+# ---------------------------------------------------------------------------
+# ITEMS field delimiter
+# ---------------------------------------------------------------------------
+
+@test "add_item: refuses a target containing the | field delimiter" {
+  local before=${#ITEMS[@]} refused=0
+
+  add_item "label" "$HOME/odd|name" trash safe 1 || refused=1
+
+  [ "$refused" -eq 1 ]
+  [ "${#ITEMS[@]}" -eq "$before" ]
+}

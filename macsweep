@@ -233,10 +233,20 @@ immediate_children() {
 # kind: trash (moved not deleted) | delete | delete_snapshot | cmd
 # filter_fn (optional): a function name called as `filter_fn <basename>` for
 #   "trash" items — returning 0 excludes that child from the move.
+ITEM_FIELD_SEPARATOR="|"
+
 add_item() {
   local label="$1" target="$2" kind="$3" category="$4" kb="$5" filter_fn="${6:-}"
+  # A separator inside a field would shift every later field on read-back.
+  case "$label$target" in
+    *"$ITEM_FIELD_SEPARATOR"*)
+      echo "  skipped — '$ITEM_FIELD_SEPARATOR' in name: $target"
+      return 1
+      ;;
+  esac
   TOTAL_ESTIMATE_KB=$((TOTAL_ESTIMATE_KB + kb))
-  ITEMS+=("$label|$target|$kind|$category|$kb|$filter_fn")
+  local sep="$ITEM_FIELD_SEPARATOR"
+  ITEMS+=("$label$sep$target$sep$kind$sep$category$sep$kb$sep$filter_fn")
 }
 
 # Returns 1 (without registering anything) if the path doesn't exist or is
@@ -407,7 +417,7 @@ execute_items() {
   # ${arr[@]+...}: macOS's bash 3.2 treats an empty array as unbound under -u.
   for item in ${ITEMS[@]+"${ITEMS[@]}"}; do
     i=$((i + 1))
-    IFS='|' read -r label target kind category kb filter_fn <<< "$item"
+    IFS="$ITEM_FIELD_SEPARATOR" read -r label target kind category kb filter_fn <<< "$item"
     local ok=1
 
     case "$kind" in
