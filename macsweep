@@ -406,6 +406,12 @@ collect_dev_tier() {
   command -v pod  >/dev/null 2>&1 && register_cmd "pod cache clean --all" 0 dev "pod cache clean --all"
   command -v cargo >/dev/null 2>&1 && register_contents "Cargo registry cache" "$HOME/.cargo/registry/cache" dev delete
   command -v gem  >/dev/null 2>&1 && register_cmd "gem cleanup" 0 dev "gem cleanup"
+  # Removes tool versions no tracked mise config asks for. A virtualenv built
+  # on a removed Python breaks — recreate it, or pin that version in a config.
+  command -v mise >/dev/null 2>&1 && register_cmd "mise prune (unused tool versions)" 0 dev "mise prune --yes"
+  command -v uv   >/dev/null 2>&1 && register_cmd "uv cache prune" 0 dev "uv cache prune"
+  command -v pnpm >/dev/null 2>&1 && register_cmd "pnpm store prune" 0 dev "pnpm store prune"
+  command -v dotnet >/dev/null 2>&1 && register_cmd "NuGet caches (dotnet nuget locals)" 0 dev "dotnet nuget locals all --clear"
   echo
 }
 

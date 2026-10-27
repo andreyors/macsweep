@@ -411,6 +411,40 @@ esac'
 }
 
 # ---------------------------------------------------------------------------
+# Dev tier: version managers and package caches
+# ---------------------------------------------------------------------------
+
+# Each row: "<tool>|<exact command macsweep must run>".
+DEV_TOOL_COMMANDS=(
+  "mise|mise prune --yes"
+  "uv|uv cache prune"
+  "pnpm|pnpm store prune"
+  "dotnet|dotnet nuget locals all --clear"
+)
+
+@test "dev tier: execute runs each tool's own cleanup command" {
+  use_stub_path
+  local row
+  for row in "${DEV_TOOL_COMMANDS[@]}"; do make_stub "${row%%|*}"; done
+
+  run "$SCRIPT" --dev --execute --yes
+
+  [ "$status" -eq 0 ]
+  for row in "${DEV_TOOL_COMMANDS[@]}"; do
+    [[ "$(calls_log)" == *"${row#*|}"* ]] || { echo "missing call: ${row#*|}"; return 1; }
+  done
+}
+
+@test "dev tier: tools that are not installed are not listed" {
+  use_stub_path
+
+  run "$SCRIPT" --dev
+
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"mise prune"* ]]
+}
+
+# ---------------------------------------------------------------------------
 # ITEMS field delimiter
 # ---------------------------------------------------------------------------
 
