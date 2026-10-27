@@ -102,6 +102,46 @@ render_progress() {
   printf "  [%s] %3d%%  %s / %s   %s" "$bar" "$pct" "$(human "$current")" "$(human "$total")" "$label"
 }
 
+BYTES_PER_KIB=1024
+
+# Docker size string (decimal SI units, e.g. "4.21GB", "1.5kB") -> KiB.
+docker_size_to_kb() {
+  local size="$1"
+  awk -v size="$size" -v bytes_per_kib="$BYTES_PER_KIB" 'BEGIN {
+    unit = size
+    sub(/^[0-9.]+/, "", unit)
+    bytes_per_unit["B"] = 1; bytes_per_unit["kB"] = 1e3; bytes_per_unit["MB"] = 1e6
+    bytes_per_unit["GB"] = 1e9; bytes_per_unit["TB"] = 1e12
+    printf "%d", (size + 0) * bytes_per_unit[unit] / bytes_per_kib
+  }'
+}
+
+# Reads `docker system df --format '{{.Type}}\t{{.Reclaimable}}'` and prints
+# the KiB that `docker system prune -af` can free.
+docker_prunable_kb() {
+  local type reclaimable total_kb=0
+  while IFS=$'\t' read -r type reclaimable; do
+    # prune -af never removes volumes — that needs --volumes, which we don't pass.
+    [ "$type" = "Local Volumes" ] && continue
+    total_kb=$((total_kb + $(docker_size_to_kb "${reclaimable%% *}")))
+  done
+  echo "$total_kb"
+}
+
+# Reads `docker buildx ls --format json` (one builder per line) and prints
+# "name<TAB>status" for each docker-container builder. Those keep their build
+# cache inside their own container, out of reach of `docker system prune`.
+docker_container_builders() {
+  local line name status
+  while IFS= read -r line; do
+    case "$line" in *'"Driver":"docker-container"'*) ;; *) continue ;; esac
+    # The builder's own "Name" comes before "Nodes"; node names come after.
+    name=$(printf '%s' "${line%%\"Nodes\"*}" | sed -n 's/.*"Name":"\([^"]*\)".*/\1/p')
+    status=$(printf '%s' "$line" | sed -n 's/.*"Status":"\([^"]*\)".*/\1/p')
+    printf '%s\t%s\n' "$name" "$status"
+  done
+}
+
 # ---------------------------------------------------------------------------
 # Side-effecting helpers
 # ---------------------------------------------------------------------------
@@ -151,6 +191,10 @@ is_process_running() {
 
 docker_daemon_up() {
   command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
+}
+
+colima_running() {
+  command -v colima >/dev/null 2>&1 && colima status >/dev/null 2>&1
 }
 
 log_line() {
@@ -372,9 +416,29 @@ collect_docker_tier() {
   elif ! docker_daemon_up; then
     echo "  Docker daemon not running — start Docker Desktop to prune"
   else
-    register_cmd "docker system prune -af" 0 docker "docker system prune -af"
+    local prunable_kb
+    prunable_kb=$(docker system df --format '{{.Type}}\t{{.Reclaimable}}' 2>/dev/null | docker_prunable_kb)
+    register_cmd "docker system prune -af" "$prunable_kb" docker "docker system prune -af"
+    register_buildx_builders
+    # Registered after every prune: the VM's disk image only shrinks on the
+    # host once the guest discards the blocks those prunes freed.
+    if colima_running; then
+      register_cmd "Colima VM disk trim (returns space to macOS)" 0 docker "colima ssh -- sudo fstrim -a"
+    fi
   fi
   echo
+}
+
+register_buildx_builders() {
+  local name status quoted_name cmd
+  while IFS=$'\t' read -r name status; do
+    [ -n "$name" ] || continue
+    quoted_name=$(printf '%q' "$name")
+    cmd="docker buildx prune --builder $quoted_name -af"
+    # prune boots a stopped builder; stop it again so the run leaves it as found.
+    [ "$status" = "stopped" ] && cmd+=" && docker buildx stop $quoted_name"
+    register_cmd "buildx builder cache: $name" 0 docker "$cmd"
+  done < <(docker buildx ls --format json 2>/dev/null | docker_container_builders)
 }
 
 collect_ai_tier() {

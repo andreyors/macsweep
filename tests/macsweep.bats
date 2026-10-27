@@ -30,6 +30,41 @@ trash_run_dir() {
   find "$HOME/.Trash" -maxdepth 1 -name 'macsweep-*' -type d | head -1
 }
 
+# Where stubbed commands record "<name> <args>" for every call.
+CALLS_LOG_NAME="calls.log"
+
+# Base utilities macsweep (and make_stub's chmod) need to run at all. Cleanup
+# tools that ship in /usr/bin (gem, pip3, xcrun, hdiutil, ...) are left out.
+SANDBOX_SYSTEM_TOOLS=(bash awk basename cat chmod date df dirname du find grep
+  head mkdir mv pgrep rm sed sleep sort tail tput tr wc)
+
+# Restricts PATH to stubs plus SANDBOX_SYSTEM_TOOLS, so a test sees only the
+# tools it stubbed — never the developer's real docker, mise, gem, etc.
+use_stub_path() {
+  local tool
+  mkdir -p "$TESTDIR/bin" "$TESTDIR/sysbin"
+  for tool in "${SANDBOX_SYSTEM_TOOLS[@]}"; do
+    ln -s "$(command -v "$tool")" "$TESTDIR/sysbin/$tool"
+  done
+  export PATH="$TESTDIR/bin:$TESTDIR/sysbin"
+}
+
+# Writes an executable stub: it logs its call, then runs the optional body.
+make_stub() {
+  local name="$1" body="${2:-}"
+  mkdir -p "$TESTDIR/bin"
+  cat > "$TESTDIR/bin/$name" <<EOF
+#!/bin/bash
+echo "$name \$*" >> "$TESTDIR/$CALLS_LOG_NAME"
+$body
+EOF
+  chmod +x "$TESTDIR/bin/$name"
+}
+
+calls_log() {
+  cat "$TESTDIR/$CALLS_LOG_NAME" 2>/dev/null
+}
+
 # ---------------------------------------------------------------------------
 # human()
 # ---------------------------------------------------------------------------
@@ -259,6 +294,120 @@ trash_run_dir() {
     require_not_root 0 || exit 1
   '
   [ "$status" -ne 0 ]
+}
+
+# ---------------------------------------------------------------------------
+# Docker sizing
+# ---------------------------------------------------------------------------
+
+BYTES_PER_KIB=1024
+
+@test "docker_size_to_kb: converts docker's decimal units to KiB" {
+  local size expected_kb
+  # docker prints decimal SI sizes; each row is "<docker size> <bytes>".
+  while read -r size bytes; do
+    expected_kb=$(( bytes / BYTES_PER_KIB ))
+    [ "$(docker_size_to_kb "$size")" = "$expected_kb" ] || {
+      echo "docker_size_to_kb $size: got $(docker_size_to_kb "$size"), want $expected_kb"
+      return 1
+    }
+  done <<'TABLE'
+0B 0
+2048B 2048
+1.5kB 1500
+109.2MB 109200000
+4.21GB 4210000000
+1.2TB 1200000000000
+TABLE
+}
+
+@test "docker_prunable_kb: sums images, containers and build cache, never volumes" {
+  local images_size="4.21GB" containers_size="1.171MB" volumes_size="3.841GB" build_cache_size="3.359GB"
+  local expected_kb=$(( $(docker_size_to_kb "$images_size") + $(docker_size_to_kb "$containers_size") + $(docker_size_to_kb "$build_cache_size") ))
+
+  run docker_prunable_kb < <(printf 'Images\t%s (92%%)\nContainers\t%s (98%%)\nLocal Volumes\t%s (98%%)\nBuild Cache\t%s\n' \
+    "$images_size" "$containers_size" "$volumes_size" "$build_cache_size")
+
+  [ "$output" = "$expected_kb" ]
+}
+
+# ---------------------------------------------------------------------------
+# buildx builders
+# ---------------------------------------------------------------------------
+
+BUILDER_NAME="nginx-modsec-builder"
+
+# Two lines of real `docker buildx ls --format json`, trimmed: one
+# docker-container builder (stopped) and the engine's own docker builder.
+buildx_ls_json() {
+  printf '%s\n' \
+    '{"Current":false,"Driver":"docker-container","Name":"'"$BUILDER_NAME"'","Nodes":[{"Endpoint":"colima","Name":"'"$BUILDER_NAME"'0","Status":"stopped"}]}' \
+    '{"Current":true,"Driver":"docker","Name":"colima","Nodes":[{"Endpoint":"colima","Name":"colima","Status":"running"}]}'
+}
+
+@test "docker_container_builders: lists only docker-container builders with their status" {
+  run docker_container_builders < <(buildx_ls_json)
+
+  [ "$output" = "$(printf '%s\tstopped' "$BUILDER_NAME")" ]
+}
+
+# ---------------------------------------------------------------------------
+# Docker tier against stubbed docker / colima
+# ---------------------------------------------------------------------------
+
+DOCKER_IMAGES_RECLAIMABLE="2GB"
+DOCKER_IMAGES_RECLAIMABLE_BYTES=2000000000
+
+# docker stub: daemon up, one image row in `system df`, the buildx fixture.
+stub_docker() {
+  make_stub docker '
+case "$1 $2" in
+  "system df") printf "Images\t'"$DOCKER_IMAGES_RECLAIMABLE"' (50%%)\n" ;;
+  "buildx ls") printf "%s\n" '"'$(buildx_ls_json | sed "s/'/'\\\\''/g")'"' ;;
+esac'
+}
+
+@test "docker tier: dry run sizes the prune from docker system df" {
+  use_stub_path
+  stub_docker
+
+  run "$SCRIPT" --docker
+
+  [ "$status" -eq 0 ]
+  local expected_kb=$(( DOCKER_IMAGES_RECLAIMABLE_BYTES / BYTES_PER_KIB ))
+  [[ "$output" == *"docker system prune -af"*"$(human "$expected_kb")"* ]]
+}
+
+@test "docker tier: execute prunes a stopped buildx builder, then stops it again" {
+  use_stub_path
+  stub_docker
+
+  run "$SCRIPT" --docker --execute --yes
+
+  [ "$status" -eq 0 ]
+  [[ "$(calls_log)" == *"docker buildx prune --builder $BUILDER_NAME -af"*"docker buildx stop $BUILDER_NAME"* ]]
+}
+
+@test "docker tier: execute trims the Colima disk after pruning when Colima runs" {
+  use_stub_path
+  stub_docker
+  make_stub colima
+
+  run "$SCRIPT" --docker --execute --yes
+
+  [ "$status" -eq 0 ]
+  [[ "$(calls_log)" == *"docker system prune -af"*"colima ssh -- sudo fstrim -a"* ]]
+}
+
+@test "docker tier: no Colima trim when Colima is not running" {
+  use_stub_path
+  stub_docker
+  make_stub colima 'exit 1'
+
+  run "$SCRIPT" --docker
+
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"fstrim"* ]]
 }
 
 # ---------------------------------------------------------------------------
